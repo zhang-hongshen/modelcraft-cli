@@ -51,7 +51,7 @@ struct ModelCraftCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "modelcraft",
         abstract: "Local-first terminal AI coding assistant powered by ModelCraftKit.",
-        version: "0.1.0",
+        version: "0.2.0",
         subcommands: [
             ExecCommand.self,
             ModelsCommand.self,

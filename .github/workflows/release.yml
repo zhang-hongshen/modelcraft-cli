@@ -1,0 +1,218 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish
+        required: true
+        type: string
+      notes:
+        description: Optional release notes override
+        required: false
+        type: string
+      latest:
+        description: Mark as latest release
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      latest: ${{ steps.version.outputs.latest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Fetch tags
+        run: git fetch --force --tags origin
+
+      - name: Resolve version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_LATEST: ${{ inputs.latest }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            LATEST="${INPUT_LATEST:-true}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            LATEST="true"
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::Tag $TAG does not exist"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > notes.md
+          else
+            PREVIOUS_TAG=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+            if [ "$(git cat-file -t "$TAG")" = "tag" ]; then
+              git for-each-ref --format='%(contents:body)' "refs/tags/$TAG" > notes.md
+            fi
+            if [ ! -s notes.md ]; then
+              git log --no-merges --pretty='%s' "${PREVIOUS_TAG:+$PREVIOUS_TAG..}$TAG" | awk '{print NR ". " $0}' > notes.md
+            fi
+          fi
+          cat notes.md
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+
+  build:
+    name: Build
+    needs: prepare
+    runs-on: xcode-27
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+
+      - name: Inject version
+        run: |
+          python3 -c '
+          import os, re
+          path = "Sources/ModelCraftCLI/ModelCraftCLI.swift"
+          version = os.environ["VERSION"]
+          with open(path) as f:
+              text = f.read()
+          updated, count = re.subn(r"version:\s*\"[^\"]*\"", f"version: \"{version}\"", text, count=1)
+          if count != 1:
+              raise SystemExit("Failed to update CLI version string")
+          with open(path, "w") as f:
+              f.write(updated)
+          '
+
+      - name: Build CLI
+        run: |
+          mkdir -p build
+          SCHEMES=$(xcodebuild -list | awk '/Schemes:/{flag=1;next} flag && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print}')
+          echo "Available schemes:"
+          echo "$SCHEMES"
+          if echo "$SCHEMES" | grep -qx "modelcraft"; then
+            SCHEME="modelcraft"
+          elif echo "$SCHEMES" | grep -qx "modelcraft-cli"; then
+            SCHEME="modelcraft-cli"
+          else
+            echo "::error::Could not find modelcraft or modelcraft-cli scheme"
+            exit 1
+          fi
+          echo "Building scheme: $SCHEME"
+          set -o pipefail
+          xcodebuild build \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath build/DerivedData \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            2>&1 | tee build/xcodebuild.log | xcbeautify --renderer github-actions
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+
+      - name: Package archive
+        run: |
+          PRODUCTS_DIR="build/DerivedData/Build/Products/Release"
+          if [ ! -x "$PRODUCTS_DIR/modelcraft" ]; then
+            echo "::error::Built binary not found at $PRODUCTS_DIR/modelcraft"
+            ls -la "$PRODUCTS_DIR"
+            exit 1
+          fi
+          BUILT_VERSION=$("$PRODUCTS_DIR/modelcraft" --version)
+          echo "Built CLI version: $BUILT_VERSION"
+          if [ "$BUILT_VERSION" != "$VERSION" ]; then
+            echo "::error::CLI version ($BUILT_VERSION) does not match tag version ($VERSION)"
+            exit 1
+          fi
+          STAGE="build/stage"
+          mkdir -p "$STAGE"
+          cp -R "$PRODUCTS_DIR/modelcraft" "$STAGE/"
+          shopt -s nullglob
+          for bundle in "$PRODUCTS_DIR"/*.bundle; do
+            cp -R "$bundle" "$STAGE/"
+          done
+          ls -la "$STAGE"
+          ARCHIVE="modelcraft_${VERSION}_macos_arm64.tar.gz"
+          tar -czf "$ARCHIVE" -C "$STAGE" .
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive
+          path: modelcraft_${{ needs.prepare.outputs.version }}_macos_arm64.tar.gz
+
+  release:
+    name: Publish release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      LATEST: ${{ needs.prepare.outputs.latest }}
+    steps:
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: notes
+
+      - name: Download archive
+        uses: actions/download-artifact@v8
+        with:
+          name: archive
+
+      - name: Create GitHub Release
+        run: |
+          flags=(--verify-tag)
+          [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
+          [[ "$LATEST" == "true" ]] || flags+=(--latest=false)
+          gh release create "$TAG" "modelcraft_${VERSION}_macos_arm64.tar.gz" "${flags[@]}" --title "$VERSION" --notes-file notes.md

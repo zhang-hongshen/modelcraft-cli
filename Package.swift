@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "modelcraft", targets: ["ModelCraftCLI"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/zhang-hongshen/ModelCraftKit.git", from: "0.1.0"),
+        .package(url: "https://github.com/zhang-hongshen/ModelCraftKit.git", from: "0.2.1"),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "3.32.3"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.5.0"),
     ],
