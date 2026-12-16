@@ -1,198 +1,183 @@
-import Darwin
 import Foundation
 import MLXLMCommon
 import ModelCraftKit
+import class ModelCraftKit.Message
 import class ModelCraftKit.Thread
 
 @MainActor
 final class TurnExecutor {
-    struct ToolCallSummary: Encodable {
-        let name: String
-        let headline: String
-        let isError: Bool
-        let output: String
-    }
-
-    struct JSONTurnSummary: Encodable {
-        let threadID: String
-        let model: String
-        let result: String
-        let thinking: String?
-        let tokenCount: Int
-        let toolCalls: [ToolCallSummary]
-
-        enum CodingKeys: String, CodingKey {
-            case threadID = "thread_id"
-            case model
-            case result
-            case thinking
-            case tokenCount = "token_count"
-            case toolCalls = "tool_calls"
-        }
-    }
-
     let threadService: ThreadService
     let workingDirectory: URL
-    let outputFormat: OutputFormat
-    let isPrintMode: Bool
-    var showThinking: Bool
 
     private var activePatchArgument: String?
     private var interactionTask: Task<Void, Never>?
 
     init(
-        isUnattended: Bool,
-        permissionMode: ToolPermissionMode,
-        workingDirectory: URL,
-        outputFormat: OutputFormat,
-        isPrintMode: Bool,
-        showThinking: Bool
+        permissionLevel: PermissionLevel,
+        workingDirectory: URL
     ) {
-        self.threadService = ThreadService(isUnattended: isUnattended)
-        self.threadService.permissionModeOverride = permissionMode
+        self.threadService = ThreadService(isUnattended: false)
+        self.threadService.permissionModeOverride = permissionLevel.kitMode
         self.workingDirectory = workingDirectory
-        self.outputFormat = outputFormat
-        self.isPrintMode = isPrintMode
-        self.showThinking = showThinking
     }
 
-    var permissionMode: ToolPermissionMode {
-        get { threadService.permissionModeOverride ?? .auto }
-        set { threadService.permissionModeOverride = newValue }
+    var permissionLevel: PermissionLevel {
+        get { PermissionLevel(kitMode: threadService.permissionModeOverride ?? .auto) }
+        set { threadService.permissionModeOverride = newValue.kitMode }
+    }
+
+    var additionalWorkingDirectories: [URL] {
+        get { threadService.additionalWorkingDirectories }
+        set { threadService.additionalWorkingDirectories = newValue }
     }
 
     func execute(
         model: LocalModel,
         thread: Thread,
         prompt: String,
-        attachments: [URL] = []
-    ) async throws {
+        attachments: [URL] = [],
+        statusLineProvider: (@MainActor () -> String)? = nil,
+        onCyclePermission: (@MainActor () -> Void)? = nil
+    ) async throws -> (text: String, attachments: [PastedAttachment]) {
         let message = Message(role: .user, content: prompt)
         if !attachments.isEmpty {
             message.addFiles(attachments)
         }
-        try await run(model: model, thread: thread) {
-            try await self.threadService.sendMessage(model: model, thread: thread, message: message)
-        }
-    }
-
-    func resend(model: LocalModel, thread: Thread, message: Message) async throws {
-        try await run(model: model, thread: thread) {
-            try await self.threadService.resendMessage(model: model, thread: thread, message: message)
-        }
+        return try await run(
+            model: model,
+            thread: thread,
+            initialMessage: message,
+            statusLineProvider: statusLineProvider,
+            onCyclePermission: onCyclePermission
+        )
     }
 
     private func run(
         model: LocalModel,
         thread: Thread,
-        operation: @escaping @MainActor () async throws -> Void
-    ) async throws {
-        let renderer = TerminalRenderer(showThinking: showThinking, isPrintMode: isPrintMode)
+        initialMessage: Message,
+        statusLineProvider: (@MainActor () -> String)?,
+        onCyclePermission: (@MainActor () -> Void)?
+    ) async throws -> (text: String, attachments: [PastedAttachment]) {
+        let renderer = TerminalRenderer()
         renderer.resetTurnState()
 
-        var collectedAssistantText = ""
-        var collectedToolCalls: [ToolCallSummary] = []
-        var latestTokenCount = thread.tokenCount
+        var interruptedByUser = false
+        var queuedMeta: [(message: Message, rawText: String, attachments: [PastedAttachment])] = []
+
+        func triggerInterrupt() {
+            interruptedByUser = true
+            for queued in threadService.queuedMessages {
+                threadService.removeQueuedMessage(queued)
+            }
+            queuedMeta.removeAll()
+            interactionTask?.cancel()
+            Task { @MainActor in
+                await threadService.stopGenerating(thread: thread)
+            }
+        }
+
+        let dock: LiveTurnComposer?
+        if let statusLineProvider {
+            let composer = LiveTurnComposer(
+                placeholder: "Ask Anything.",
+                statusLineProvider: statusLineProvider,
+                queuedPreviewsProvider: {
+                    let activeIDs = Set(self.threadService.queuedMessages.map(\.id))
+                    return queuedMeta
+                        .filter { activeIDs.contains($0.message.id) }
+                        .map(\.rawText)
+                },
+                onQueueMessage: { rawText, pastedAttachments in
+                    let (resolvedPrompt, _) = CLIRuntime.resolveSkillMentions(from: rawText)
+                    let queued = Message(role: .user, content: resolvedPrompt)
+                    if !pastedAttachments.isEmpty {
+                        queued.addFiles(pastedAttachments.map(\.url))
+                    }
+                    queuedMeta.append((message: queued, rawText: rawText, attachments: pastedAttachments))
+                    self.threadService.enqueue(queued)
+                },
+                onPopLastQueued: {
+                    let activeIDs = Set(self.threadService.queuedMessages.map(\.id))
+                    while let last = queuedMeta.last, !activeIDs.contains(last.message.id) {
+                        queuedMeta.removeLast()
+                    }
+                    guard let last = queuedMeta.popLast() else { return nil }
+                    self.threadService.removeQueuedMessage(last.message)
+                    return (last.rawText, last.attachments)
+                },
+                onCyclePermission: {
+                    onCyclePermission?()
+                },
+                onInterrupt: {
+                    triggerInterrupt()
+                }
+            )
+            composer.start()
+            if composer.isActive {
+                dock = composer
+                renderer.outputHandler = { chunk in
+                    composer.appendOutput(chunk)
+                }
+                renderer.statusHandler = { status in
+                    composer.setStatus(status)
+                }
+            } else {
+                dock = nil
+            }
+        } else {
+            dock = nil
+        }
+
+        func flushConsumedQueuedMessages() {
+            let remainingIDs = Set(threadService.queuedMessages.map(\.id))
+            var consumed: [(message: Message, rawText: String, attachments: [PastedAttachment])] = []
+            queuedMeta.removeAll { entry in
+                if !remainingIDs.contains(entry.message.id) {
+                    consumed.append(entry)
+                    return true
+                }
+                return false
+            }
+            guard !consumed.isEmpty else { return }
+            renderer.handleAssistantFinished()
+            for entry in consumed {
+                let line = "\n \(ANSI.rgb("›", 235, 72, 42, bold: true)) \(ANSI.bold(entry.rawText))\n"
+                if let dock {
+                    dock.appendOutput(line)
+                } else if let data = line.data(using: .utf8) {
+                    FileHandle.standardOutput.write(data)
+                }
+            }
+            dock?.refreshDock()
+        }
 
         threadService.onEvent = { [weak self] event in
             guard let self else { return }
             switch event {
             case .assistantChunk(let chunk):
-                collectedAssistantText.append(chunk)
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleAssistantChunk(chunk)
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON(["type": "assistant_delta", "delta": chunk])
-                }
-
-            case .assistantFinished(let content):
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleAssistantFinished()
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON(["type": "assistant_message", "content": content])
-                }
-
+                flushConsumedQueuedMessages()
+                renderer.handleAssistantChunk(chunk)
+            case .assistantFinished:
+                renderer.handleAssistantFinished()
             case .toolStarted(let call):
+                flushConsumedQueuedMessages()
                 if call.function.name == ToolNames.applyPatch {
                     self.activePatchArgument = call.function.arguments["patch"]?.stringValue
                 } else {
                     self.activePatchArgument = nil
                 }
-                let headline = TerminalRenderer.toolHeadline(for: call)
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleToolStarted(call)
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON([
-                        "type": "tool_start",
-                        "tool": call.function.name,
-                        "headline": headline,
-                    ])
-                }
-
+                renderer.handleToolStarted(call)
             case .toolProgress(let toolName, let description):
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleToolProgress(toolName: toolName, description: description)
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON([
-                        "type": "tool_progress",
-                        "tool": toolName,
-                        "description": description,
-                    ])
-                }
-
+                renderer.handleToolProgress(toolName: toolName, description: description)
             case .toolFinished(let call, let result):
                 self.activePatchArgument = nil
-                let preview = TerminalRenderer.resultPreview(for: result)
-                collectedToolCalls.append(ToolCallSummary(
-                    name: call.function.name,
-                    headline: TerminalRenderer.toolHeadline(for: call),
-                    isError: result.isError,
-                    output: preview
-                ))
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleToolFinished(call, result: result)
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON([
-                        "type": "tool_result",
-                        "tool": call.function.name,
-                        "is_error": result.isError,
-                        "output": preview,
-                    ])
-                }
-
+                renderer.handleToolFinished(call, result: result)
             case .contextCompacting(let isCompacting):
-                switch self.outputFormat {
-                case .text:
-                    renderer.handleCompacting(isCompacting)
-                case .json:
-                    break
-                case .streamJSON:
-                    self.emitStreamJSON([
-                        "type": "compacting",
-                        "active": isCompacting,
-                    ])
-                }
-
-            case .tokenCountUpdated(let count):
-                latestTokenCount = count
-                if self.outputFormat == .streamJSON {
-                    self.emitStreamJSON(["type": "token_count", "tokens": count])
-                }
+                renderer.handleCompacting(isCompacting)
+            case .tokenCountUpdated:
+                flushConsumedQueuedMessages()
+                dock?.refreshDock()
             }
         }
 
@@ -202,12 +187,19 @@ final class TurnExecutor {
             let patch = self.activePatchArgument
             let cwd = self.workingDirectory
             self.interactionTask = Task { @MainActor in
+                await dock?.suspend()
+                defer {
+                    if !Task.isCancelled && !interruptedByUser {
+                        dock?.resume()
+                    }
+                }
                 switch interaction {
                 case .approval(let pending):
                     let decision = await InteractivePrompt.askApproval(
                         pending.request,
                         rawPatch: pending.request.toolName == ToolNames.applyPatch ? patch : nil
                     )
+                    guard !Task.isCancelled else { return }
                     self.threadService.interactionCoordinator.resolveApproval(decision)
 
                 case .userInput(let pending):
@@ -215,28 +207,13 @@ final class TurnExecutor {
                         pending.request,
                         workingDirectory: cwd
                     )
+                    guard !Task.isCancelled else { return }
                     self.threadService.interactionCoordinator.submitUserInput(answers)
                 }
             }
         }
 
-        // Intercept Ctrl+C during generation to cancel the active turn cleanly.
-        signal(SIGINT, SIG_IGN)
-        let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        var interruptedByUser = false
-        sigintSource.setEventHandler { [weak self] in
-            guard let self else { return }
-            interruptedByUser = true
-            self.interactionTask?.cancel()
-            Task { @MainActor in
-                await self.threadService.stopGenerating(thread: thread)
-            }
-        }
-        sigintSource.resume()
-
         defer {
-            sigintSource.cancel()
-            signal(SIGINT, SIG_DFL)
             interactionTask?.cancel()
             interactionTask = nil
             threadService.onEvent = nil
@@ -244,72 +221,53 @@ final class TurnExecutor {
         }
 
         do {
-            try await operation()
-        } catch is CancellationError where interruptedByUser {
-            if outputFormat == .text {
-                renderer.handleAssistantFinished()
-                let notice = "\n\(ANSI.yellow("Interrupted."))\n"
-                if let data = notice.data(using: .utf8) {
-                    FileHandle.standardError.write(data)
+            try await CLIRuntime.withSIGINT(onInterrupt: {
+                triggerInterrupt()
+            }) {
+                try await self.threadService.sendMessage(
+                    model: model,
+                    thread: thread,
+                    message: initialMessage
+                )
+                flushConsumedQueuedMessages()
+
+                // Drain any message queued right as the primary run completed.
+                while !interruptedByUser, let nextQueued = self.threadService.queuedMessages.first {
+                    self.threadService.removeQueuedMessage(nextQueued)
+                    if let idx = queuedMeta.firstIndex(where: { $0.message.id == nextQueued.id }) {
+                        let meta = queuedMeta.remove(at: idx)
+                        renderer.handleAssistantFinished()
+                        let line = "\n \(ANSI.rgb("›", 235, 72, 42, bold: true)) \(ANSI.bold(meta.rawText))\n"
+                        if let dock {
+                            dock.appendOutput(line)
+                        } else if let data = line.data(using: .utf8) {
+                            FileHandle.standardOutput.write(data)
+                        }
+                        dock?.refreshDock()
+                    }
+                    renderer.resetTurnState()
+                    try await self.threadService.sendMessage(
+                        model: model,
+                        thread: thread,
+                        message: nextQueued
+                    )
+                    flushConsumedQueuedMessages()
                 }
-            } else if outputFormat == .streamJSON {
-                emitStreamJSON(["type": "interrupted"])
             }
-            return
+            renderer.handleAssistantFinished()
+            return await dock?.stop() ?? ("", [])
+        } catch where interruptedByUser {
+            renderer.handleAssistantFinished()
+            let draft = await dock?.stop() ?? ("", [])
+            let notice = "\n\(ANSI.yellow("Interrupted."))\n"
+            if let data = notice.data(using: .utf8) {
+                FileHandle.standardError.write(data)
+            }
+            return draft
         } catch {
-            if outputFormat == .streamJSON {
-                emitStreamJSON(["type": "error", "message": error.localizedDescription])
-            }
+            renderer.handleAssistantFinished()
+            _ = await dock?.stop()
             throw error
         }
-
-        let (finalAnswer, finalThinking) = Self.splitThinking(collectedAssistantText)
-        switch outputFormat {
-        case .text:
-            break
-        case .json:
-            let summary = JSONTurnSummary(
-                threadID: thread.id.uuidString,
-                model: model.id,
-                result: finalAnswer,
-                thinking: finalThinking,
-                tokenCount: latestTokenCount,
-                toolCalls: collectedToolCalls
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(summary)
-            FileHandle.standardOutput.write(data)
-            FileHandle.standardOutput.write(Data("\n".utf8))
-        case .streamJSON:
-            emitStreamJSON([
-                "type": "done",
-                "thread_id": thread.id.uuidString,
-                "model": model.id,
-                "token_count": latestTokenCount,
-            ])
-        }
-    }
-
-    private func emitStreamJSON(_ payload: [String: Any]) {
-        guard JSONSerialization.isValidJSONObject(payload),
-              var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        else { return }
-        data.append(contentsOf: "\n".utf8)
-        FileHandle.standardOutput.write(data)
-    }
-
-    static func splitThinking(_ raw: String) -> (answer: String, thinking: String?) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("<think>"),
-              let end = trimmed.range(of: "</think>") else {
-            return (trimmed, nil)
-        }
-        let thoughtStart = trimmed.index(trimmed.startIndex, offsetBy: "<think>".count)
-        let thought = String(trimmed[thoughtStart..<end.lowerBound])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let answer = String(trimmed[end.upperBound...])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (answer, thought.isEmpty ? nil : thought)
     }
 }

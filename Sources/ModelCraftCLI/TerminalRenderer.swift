@@ -11,6 +11,46 @@ enum ANSI {
         return isatty(STDOUT_FILENO) != 0 || isatty(STDERR_FILENO) != 0
     }()
 
+    static let supportsTrueColor: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if let colorterm = env["COLORTERM"]?.lowercased(),
+           colorterm.contains("truecolor") || colorterm.contains("24bit") {
+            return true
+        }
+        if env["TERM_PROGRAM"] == "Apple_Terminal" {
+            return false
+        }
+        return true
+    }()
+
+    static func rgb256Index(r: UInt8, g: UInt8, b: UInt8) -> Int {
+        let ri = Int(r), gi = Int(g), bi = Int(b)
+        if abs(ri - gi) < 10 && abs(gi - bi) < 10 && abs(ri - bi) < 10 {
+            let avg = (ri + gi + bi) / 3
+            if avg < 8 { return 16 }
+            if avg > 248 { return 231 }
+            return 232 + Int(((Double(avg - 8) / 247.0) * 24.0).rounded(.down))
+        }
+        let r6 = Int((Double(ri) / 255.0 * 5.0).rounded())
+        let g6 = Int((Double(gi) / 255.0 * 5.0).rounded())
+        let b6 = Int((Double(bi) / 255.0 * 5.0).rounded())
+        return 16 + 36 * r6 + 6 * g6 + b6
+    }
+
+    static func fgCode(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> String {
+        supportsTrueColor ? "38;2;\(r);\(g);\(b)" : "38;5;\(rgb256Index(r: r, g: g, b: b))"
+    }
+
+    static func bgCode(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> String {
+        supportsTrueColor ? "48;2;\(r);\(g);\(b)" : "48;5;\(rgb256Index(r: r, g: g, b: b))"
+    }
+
+    static func rgb(_ text: String, _ r: UInt8, _ g: UInt8, _ b: UInt8, bold: Bool = false) -> String {
+        guard isColorEnabled else { return text }
+        let prefix = bold ? "1;" : ""
+        return "\u{001B}[\(prefix)\(fgCode(r, g, b))m\(text)\u{001B}[0m"
+    }
+
     static func style(_ text: String, _ codes: String) -> String {
         guard isColorEnabled else { return text }
         return "\u{001B}[\(codes)m\(text)\u{001B}[0m"
@@ -19,6 +59,7 @@ enum ANSI {
     static func bold(_ text: String) -> String { style(text, "1") }
     static func dim(_ text: String) -> String { style(text, "2") }
     static func italic(_ text: String) -> String { style(text, "3") }
+    static func inverse(_ text: String) -> String { style(text, "7") }
     static func red(_ text: String) -> String { style(text, "31") }
     static func green(_ text: String) -> String { style(text, "32") }
     static func yellow(_ text: String) -> String { style(text, "33") }
@@ -29,11 +70,110 @@ enum ANSI {
     static func boldGreen(_ text: String) -> String { style(text, "1;32") }
     static func boldYellow(_ text: String) -> String { style(text, "1;33") }
     static func boldRed(_ text: String) -> String { style(text, "1;31") }
+
+    static func permissionBadge(_ level: PermissionLevel) -> String {
+        switch level {
+        case .ask: yellow(level.label)
+        case .auto: green(level.label)
+        case .fullAccess: boldRed(level.label)
+        }
+    }
+
+    static func visualRowCount(of text: String, termCols: Int) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let cols = max(1, termCols)
+        var rows = 1
+        var col = 0
+        var i = text.startIndex
+        while i < text.endIndex {
+            if text[i] == "\u{001B}" {
+                let next = text.index(after: i)
+                if next < text.endIndex && text[next] == "[" {
+                    var j = text.index(after: next)
+                    while j < text.endIndex {
+                        let scalar = text[j].unicodeScalars.first?.value ?? 0
+                        j = text.index(after: j)
+                        if (0x40...0x7E).contains(scalar) { break }
+                    }
+                    i = j
+                    continue
+                }
+            }
+            let ch = text[i]
+            let w = charDisplayWidth(ch)
+            if col + w > cols && col > 0 {
+                rows += 1
+                col = w
+            } else {
+                col += w
+            }
+            i = text.index(after: i)
+        }
+        return rows
+    }
+
+    static func strip(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{001B}\\[[0-9;?]*[A-Za-z]", with: "", options: .regularExpression)
+    }
+
+    static func displayWidth(_ text: String) -> Int {
+        var width = 0
+        for scalar in strip(text).unicodeScalars {
+            width += scalarDisplayWidth(scalar)
+        }
+        return width
+    }
+
+    static func charDisplayWidth(_ char: Character) -> Int {
+        var width = 0
+        for scalar in char.unicodeScalars {
+            width += scalarDisplayWidth(scalar)
+        }
+        return max(1, width)
+    }
+
+    private static func scalarDisplayWidth(_ scalar: Unicode.Scalar) -> Int {
+        let v = scalar.value
+        if v == 0 || v < 0x20 || (v >= 0x7F && v < 0xA0) { return 0 }
+        // Combining marks
+        if (0x0300...0x036F).contains(v)
+            || (0x1AB0...0x1AFF).contains(v)
+            || (0x1DC0...0x1DFF).contains(v)
+            || (0x20D0...0x20FF).contains(v)
+            || (0xFE20...0xFE2F).contains(v) {
+            return 0
+        }
+        // Wide East Asian & Emoji ranges
+        if (0x1100...0x115F).contains(v)
+            || (0x2E80...0xA4CF).contains(v)
+            || (0xAC00...0xD7A3).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0xFE10...0xFE19).contains(v)
+            || (0xFE30...0xFE6F).contains(v)
+            || (0xFF00...0xFF60).contains(v)
+            || (0xFFE0...0xFFE6).contains(v)
+            || (0x1F300...0x1FAFF).contains(v)
+            || (0x20000...0x3FFFD).contains(v) {
+            return 2
+        }
+        return 1
+    }
+}
+
+struct StatusLineSnapshot {
+    let modelID: String?
+    let contextWindow: Int
+    let tokenCount: Int
+    let permission: PermissionLevel
+    let directory: URL
+    let gitBranch: String?
+    let threadTitle: String?
+    let threadShortID: String
 }
 
 final class TerminalRenderer {
-    let showThinking: Bool
-    let isPrintMode: Bool
+    var outputHandler: ((String) -> Void)?
+    var statusHandler: ((String?) -> Void)?
 
     private var thinkBuffer = ""
     private var inThinkBlock = false
@@ -41,32 +181,15 @@ final class TerminalRenderer {
     private var hasPrintedAssistantText = false
     private var lastToolProgressLineLength = 0
 
-    init(showThinking: Bool, isPrintMode: Bool) {
-        self.showThinking = showThinking
-        self.isPrintMode = isPrintMode
-    }
+    init() {}
 
     private func writeStdout(_ text: String) {
+        if let outputHandler {
+            outputHandler(text)
+            return
+        }
         if let data = text.data(using: .utf8) {
             FileHandle.standardOutput.write(data)
-        }
-    }
-
-    private func writeStderr(_ text: String) {
-        if let data = text.data(using: .utf8) {
-            FileHandle.standardError.write(data)
-        }
-    }
-
-    /// Writes UI chrome to stdout in interactive mode and to stderr in print mode so stdout
-    /// remains clean for piping.
-    private func writeChrome(_ text: String) {
-        if isPrintMode {
-            if isatty(STDERR_FILENO) != 0 {
-                writeStderr(text)
-            }
-        } else {
-            writeStdout(text)
         }
     }
 
@@ -99,28 +222,19 @@ final class TerminalRenderer {
         while !thinkBuffer.isEmpty {
             if inThinkBlock {
                 if let range = thinkBuffer.range(of: closeTag) {
-                    let thought = String(thinkBuffer[..<range.lowerBound])
-                    emitThought(thought)
                     thinkBuffer.removeSubrange(..<range.upperBound)
                     inThinkBlock = false
-                    if showThinking {
-                        writeChrome("\n" + ANSI.dim("───") + "\n")
-                    } else {
-                        clearThinkingIndicatorIfNeeded()
-                    }
-                    // Trim leading newlines directly following </think>.
+                    clearThinkingIndicatorIfNeeded()
                     while thinkBuffer.first == "\n" {
                         thinkBuffer.removeFirst()
                     }
                 } else if flushRemainder {
-                    emitThought(thinkBuffer)
                     thinkBuffer = ""
                 } else {
                     let keep = trailingTagPrefixLength(in: thinkBuffer, tag: closeTag)
                     let safeCount = thinkBuffer.count - keep
                     if safeCount > 0 {
                         let splitIndex = thinkBuffer.index(thinkBuffer.startIndex, offsetBy: safeCount)
-                        emitThought(String(thinkBuffer[..<splitIndex]))
                         thinkBuffer.removeSubrange(..<splitIndex)
                     }
                     break
@@ -131,11 +245,13 @@ final class TerminalRenderer {
                     emitAnswer(before)
                     thinkBuffer.removeSubrange(..<range.upperBound)
                     inThinkBlock = true
-                    if showThinking {
-                        writeChrome(ANSI.dim("─── thinking ───") + "\n")
-                    } else if !showedThinkingIndicator && !isPrintMode {
-                        writeChrome(ANSI.dim("Thinking…"))
+                    if !showedThinkingIndicator {
                         showedThinkingIndicator = true
+                        if let statusHandler {
+                            statusHandler("Thinking…")
+                        } else {
+                            writeStdout(ANSI.dim("Thinking…"))
+                        }
                     }
                 } else if flushRemainder {
                     emitAnswer(thinkBuffer)
@@ -165,20 +281,13 @@ final class TerminalRenderer {
         return 0
     }
 
-    private func emitThought(_ text: String) {
-        guard !text.isEmpty, showThinking else { return }
-        writeChrome(ANSI.dim(ANSI.italic(text)))
-    }
-
     private func emitAnswer(_ text: String) {
         guard !text.isEmpty else { return }
         if !hasPrintedAssistantText {
             let trimmed = text.drop(while: { $0 == "\n" })
             guard !trimmed.isEmpty else { return }
             clearThinkingIndicatorIfNeeded()
-            if !isPrintMode {
-                writeStdout("\n")
-            }
+            writeStdout("\n")
             writeStdout(String(trimmed))
             hasPrintedAssistantText = true
             return
@@ -189,10 +298,14 @@ final class TerminalRenderer {
     private func clearThinkingIndicatorIfNeeded() {
         guard showedThinkingIndicator else { return }
         showedThinkingIndicator = false
+        if let statusHandler {
+            statusHandler(nil)
+            return
+        }
         if ANSI.isColorEnabled {
-            writeChrome("\r\u{001B}[2K")
+            writeStdout("\r\u{001B}[2K")
         } else {
-            writeChrome("\n")
+            writeStdout("\n")
         }
     }
 
@@ -203,43 +316,49 @@ final class TerminalRenderer {
             hasPrintedAssistantText = false
         }
         let summary = Self.toolHeadline(for: toolCall)
-        writeChrome("\n\(ANSI.cyan("●")) \(ANSI.bold(toolCall.function.name)) \(ANSI.dim(summary))\n")
+        writeStdout("\n\(ANSI.cyan("●")) \(ANSI.bold(toolCall.function.name)) \(ANSI.dim(summary))\n")
+        statusHandler?("Running \(toolCall.function.name)…")
     }
 
     func handleToolProgress(toolName: String, description: String) {
-        guard !isPrintMode || isatty(STDERR_FILENO) != 0 else { return }
+        if let statusHandler {
+            statusHandler(description)
+            return
+        }
         let line = "  \(ANSI.dim(description))"
         if ANSI.isColorEnabled {
-            writeChrome("\r\u{001B}[2K\(line)")
+            writeStdout("\r\u{001B}[2K\(line)")
             lastToolProgressLineLength = line.count
         } else {
-            writeChrome("\(line)\n")
+            writeStdout("\(line)\n")
         }
     }
 
     func handleToolFinished(_ toolCall: ToolCall, result: CallToolResult) {
-        if lastToolProgressLineLength > 0, ANSI.isColorEnabled {
-            writeChrome("\r\u{001B}[2K")
+        if let statusHandler {
+            statusHandler(nil)
+        } else if lastToolProgressLineLength > 0, ANSI.isColorEnabled {
+            writeStdout("\r\u{001B}[2K")
             lastToolProgressLineLength = 0
         }
         let icon = result.isError ? ANSI.boldRed("✗") : ANSI.green("✓")
         let title = toolCall.localizedDescription(result.isError ? .failed : .completed)
         let preview = Self.resultPreview(for: result)
-        if preview.isEmpty {
-            writeChrome("  \(icon) \(ANSI.dim(title))\n")
-        } else {
-            writeChrome("  \(icon) \(ANSI.dim(title))\n")
+        writeStdout("  \(icon) \(ANSI.dim(title))\n")
+        if !preview.isEmpty {
             for line in preview.split(separator: "\n", omittingEmptySubsequences: false) {
-                writeChrome("    \(ANSI.dim(String(line)))\n")
+                writeStdout("    \(ANSI.dim(String(line)))\n")
             }
         }
     }
 
     func handleCompacting(_ isCompacting: Bool) {
         if isCompacting {
-            writeChrome("\n\(ANSI.yellow("↻")) \(ANSI.dim("Compacting conversation context…"))\n")
+            statusHandler?("Compacting conversation context…")
+            writeStdout("\n\(ANSI.yellow("↻")) \(ANSI.dim("Compacting conversation context…"))\n")
         } else {
-            writeChrome("\(ANSI.green("✓")) \(ANSI.dim("Context compacted."))\n")
+            statusHandler?(nil)
+            writeStdout("\(ANSI.green("✓")) \(ANSI.dim("Context compacted."))\n")
         }
     }
 
@@ -338,31 +457,240 @@ final class TerminalRenderer {
         return "\(coloredBar) \(percent)% (\(used.formatted()) / \(total.formatted()))"
     }
 
+    @MainActor
+    static func renderStatusLine(items: [StatusLineItem], snapshot: StatusLineSnapshot) -> String {
+        var parts: [String] = []
+        for item in items {
+            switch item {
+            case .model:
+                if let modelID = snapshot.modelID {
+                    parts.append(ANSI.bold(modelID))
+                } else {
+                    parts.append(ANSI.yellow("no model"))
+                }
+            case .permission:
+                parts.append(ANSI.permissionBadge(snapshot.permission))
+            case .currentDir:
+                parts.append(ANSI.dim(CLIRuntime.abbreviatedPath(snapshot.directory)))
+            case .gitBranch:
+                if let branch = snapshot.gitBranch, !branch.isEmpty {
+                    parts.append(ANSI.magenta("git:\(branch)"))
+                }
+            case .contextRemaining:
+                if snapshot.contextWindow > 0 {
+                    let used = min(max(Double(snapshot.tokenCount) / Double(snapshot.contextWindow), 0), 1)
+                    let left = Int(((1 - used) * 100).rounded())
+                    let text = "\(left)% left"
+                    parts.append(left <= 20 ? ANSI.red(text) : ANSI.dim(text))
+                }
+            case .contextUsed:
+                if snapshot.contextWindow > 0 {
+                    let used = min(max(Double(snapshot.tokenCount) / Double(snapshot.contextWindow), 0), 1)
+                    let percent = Int((used * 100).rounded())
+                    let text = "\(percent)% used"
+                    parts.append(percent >= 80 ? ANSI.red(text) : ANSI.dim(text))
+                }
+            case .contextWindow:
+                if snapshot.contextWindow > 0 {
+                    parts.append(ANSI.dim("\(snapshot.contextWindow.formatted()) ctx"))
+                }
+            case .threadName:
+                if let title = snapshot.threadTitle, !title.isEmpty {
+                    parts.append(ANSI.dim(truncateInline(title, maxLength: 32)))
+                } else if !snapshot.threadShortID.isEmpty {
+                    parts.append(ANSI.dim(snapshot.threadShortID))
+                }
+            }
+        }
+        guard !parts.isEmpty else { return "" }
+        return parts.joined(separator: ANSI.dim(" · "))
+    }
+
+    // MARK: - Startup Banner & Pixel Logo
+
+    private typealias RGB = (UInt8, UInt8, UInt8)
+
+    private static let logoPalette: [Character: RGB] = [
+        "K": (22, 26, 43),
+        "S": (146, 224, 255),
+        "W": (248, 252, 255),
+        "M": (78, 102, 194),
+        "G": (38, 168, 92),
+        "g": (22, 118, 68),
+        "R": (235, 72, 42),
+        "r": (176, 40, 34),
+        "O": (245, 132, 58),
+        "P": (250, 192, 156),
+        "D": (76, 58, 86),
+        "F": (255, 214, 170),
+        "f": (226, 162, 122),
+        "B": (245, 148, 140),
+        "p": (232, 70, 108),
+        "Y": (255, 214, 82),
+        "y": (255, 242, 166),
+        "L": (142, 184, 248),
+        "l": (96, 140, 222),
+        "A": (156, 120, 114),
+    ]
+
+    /// 16x16 pixel-art portrait of the ModelCraft icon (rendered as 8 terminal rows x 16 cols).
+    private static let logoGrid: [[Character]] = [
+        Array("..KKKKKKKKKKKK.."),
+        Array(".KSSSSSSSSSSSSK."),
+        Array("KSSSSKRRRRKSSSSK"),
+        Array("KSSSKPPOORRKWWWK"),
+        Array("KWWKPRRRRRRDKSSK"),
+        Array("KSSKFFKKFFKKrKSK"),
+        Array("KSSKFFFFFFFFrKSK"),
+        Array("KSSKFFWKFFWKfRSK"),
+        Array("KMMKFFKKFFKKfRMK"),
+        Array("KGGKFFBFpFBffKGK"),
+        Array("KGGKKFFFFFFfKGGK"),
+        Array("KGGyYKlLLLlKYyGK"),
+        Array("KGGYOKLLLLLKOOGK"),
+        Array("KGGGGKORKAAKGGgK"),
+        Array(".KGGGKORKAAKGGK."),
+        Array("..KKKKKKKKKKKK.."),
+    ]
+
+    private static func stdoutWidth() -> Int {
+        var ws = winsize()
+        if ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0, ws.ws_col > 20 {
+            return Int(ws.ws_col)
+        }
+        return 80
+    }
+
+    private static func renderHalfBlockCell(top: RGB?, bottom: RGB?) -> String {
+        switch (top, bottom) {
+        case (nil, nil):
+            return " "
+        case let (t?, nil):
+            return "\u{001B}[\(ANSI.fgCode(t.0, t.1, t.2))m▀\u{001B}[0m"
+        case let (nil, b?):
+            return "\u{001B}[\(ANSI.fgCode(b.0, b.1, b.2))m▄\u{001B}[0m"
+        case let (t?, b?):
+            if t.0 == b.0 && t.1 == b.1 && t.2 == b.2 {
+                return "\u{001B}[\(ANSI.bgCode(t.0, t.1, t.2))m \u{001B}[0m"
+            }
+            return "\u{001B}[\(ANSI.fgCode(t.0, t.1, t.2));\(ANSI.bgCode(b.0, b.1, b.2))m▀\u{001B}[0m"
+        }
+    }
+
+    private static func renderLogoRows() -> [String] {
+        var rows: [String] = []
+        let height = logoGrid.count
+        let width = logoGrid[0].count
+        for pair in stride(from: 0, to: height, by: 2) {
+            var line = ""
+            for col in 0..<width {
+                let topColor = logoPalette[logoGrid[pair][col]]
+                let bottomColor = logoPalette[logoGrid[pair + 1][col]]
+                line += renderHalfBlockCell(top: topColor, bottom: bottomColor)
+            }
+            rows.append(line)
+        }
+        return rows
+    }
+
+    static func clearTerminal() {
+        guard isatty(STDOUT_FILENO) != 0 else { return }
+        fflush(stdout)
+        if let data = "\u{001B}[2J\u{001B}[3J\u{001B}[H".data(using: .utf8) {
+            FileHandle.standardOutput.write(data)
+        }
+    }
+
+    @MainActor
     static func printBanner(
-        model: LocalModel,
+        version: String = "0.2.0",
+        model: LocalModel?,
         directory: URL,
-        branch: String?,
-        mode: ToolPermissionMode,
-        thread: Thread
+        branch: String?
     ) {
-        let shortID = String(thread.id.uuidString.prefix(8)).lowercased()
-        let branchSuffix = branch.map { " " + ANSI.magenta("(\($0))") } ?? ""
-        let modeBadge: String = switch mode {
-        case .readOnly: ANSI.blue("read-only")
-        case .ask: ANSI.yellow("ask")
-        case .auto: ANSI.green("auto")
-        case .fullAccess: ANSI.boldRed("full-access")
+        let width = stdoutWidth()
+        let maxWidth = max(24, width - 1)
+        let dirText = CLIRuntime.abbreviatedPath(directory)
+        let branchSuffix = branch.map { " (\($0))" } ?? ""
+
+        guard ANSI.isColorEnabled, isatty(STDOUT_FILENO) != 0, maxWidth >= 46 else {
+            let modelLabel = model?.id ?? "No local model installed (run /model search or /model pull)"
+            print("")
+            print("\(ANSI.boldCyan("ModelCraft")) \(ANSI.dim("CLI \(version)"))  \(ANSI.dim("•"))  \(modelLabel)")
+            print("\(ANSI.dim("cwd:")) \(dirText)\(branchSuffix)")
+            print("")
+            return
+        }
+
+        let logoRows = renderLogoRows()
+        let infoBudget = max(16, maxWidth - 22)
+
+        let titleLine = ANSI.rgb(
+            truncateDisplayWidth("ModelCraft CLI \(version)", maxWidth: infoBudget),
+            235, 72, 42,
+            bold: true
+        )
+        let modelLine: String
+        if let model {
+            modelLine = ANSI.dim(truncateDisplayWidth(model.id, maxWidth: infoBudget))
+        } else {
+            modelLine = ANSI.yellow(
+                truncateDisplayWidth("No local model installed · /model search · /model pull", maxWidth: infoBudget)
+            )
+        }
+        let dirLine = ANSI.dim(truncateDisplayWidth(dirText + branchSuffix, maxWidth: infoBudget))
+
+        let infoByRow: [Int: String] = [
+            2: titleLine,
+            3: modelLine,
+            4: dirLine,
+        ]
+
+        print("")
+        for idx in 0..<logoRows.count {
+            let iconPart = "  " + logoRows[idx]
+            if let info = infoByRow[idx] {
+                print("\(iconPart)   \(info)")
+            } else {
+                print(iconPart)
+            }
         }
         print("")
-        print("\(ANSI.boldCyan("ModelCraft")) \(ANSI.dim("CLI"))  \(ANSI.dim("•"))  \(ANSI.bold(model.id)) \(ANSI.dim("(\(model.contextWindow.formatted()) ctx)"))")
-        print("\(ANSI.dim("cwd:")) \(directory.path)\(branchSuffix)  \(ANSI.dim("•"))  \(ANSI.dim("mode:")) \(modeBadge)  \(ANSI.dim("•"))  \(ANSI.dim("thread:")) \(shortID)")
-        print(ANSI.dim("Type a message, @file to reference, !cmd for shell, /help for commands, Ctrl+C to stop."))
+        print(ANSI.dim(String(repeating: "─", count: maxWidth)))
         print("")
     }
 
     static func truncateInline(_ text: String, maxLength: Int) -> String {
-        let singleLine = text.replacingOccurrences(of: "\n", with: " ")
+        let singleLine = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
         if singleLine.count <= maxLength { return singleLine }
         return String(singleLine.prefix(maxLength - 1)) + "…"
+    }
+
+    static func truncateDisplayWidth(_ text: String, maxWidth: Int) -> String {
+        let singleLine = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        guard maxWidth > 1 else { return maxWidth == 1 ? "…" : "" }
+        if ANSI.displayWidth(singleLine) <= maxWidth {
+            return singleLine
+        }
+        var out = ""
+        var width = 0
+        for ch in singleLine {
+            let w = ANSI.charDisplayWidth(ch)
+            if width + w + 1 > maxWidth {
+                out.append("…")
+                break
+            }
+            out.append(ch)
+            width += w
+        }
+        return out
     }
 }

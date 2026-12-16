@@ -1,4 +1,4 @@
-import ArgumentParser
+import AppKit
 import Darwin
 import Foundation
 import ModelCraftKit
@@ -6,16 +6,13 @@ import class ModelCraftKit.Thread
 import SwiftData
 import UniformTypeIdentifiers
 
-enum PermissionModeOption: String, CaseIterable, ExpressibleByArgument {
-    case readOnly = "read-only"
+enum PermissionLevel: String, CaseIterable {
     case ask = "ask"
     case auto = "auto"
     case fullAccess = "full-access"
 
     init?(argument: String) {
         switch argument.lowercased() {
-        case "read-only", "readonly", "ro":
-            self = .readOnly
         case "ask":
             self = .ask
         case "auto":
@@ -27,9 +24,16 @@ enum PermissionModeOption: String, CaseIterable, ExpressibleByArgument {
         }
     }
 
+    init(kitMode: ToolPermissionMode) {
+        switch kitMode {
+        case .ask: self = .ask
+        case .auto: self = .auto
+        case .fullAccess: self = .fullAccess
+        }
+    }
+
     var kitMode: ToolPermissionMode {
         switch self {
-        case .readOnly: .readOnly
         case .ask: .ask
         case .auto: .auto
         case .fullAccess: .fullAccess
@@ -37,42 +41,85 @@ enum PermissionModeOption: String, CaseIterable, ExpressibleByArgument {
     }
 
     var label: String { rawValue }
+
+    var summary: String {
+        switch self {
+        case .ask: "Prompt for approval before edits or commands"
+        case .auto: "Edit inside workspace automatically; ask for sensitive actions"
+        case .fullAccess: "Run tools without asking for approval"
+        }
+    }
+
+    var next: PermissionLevel {
+        let all = Self.allCases
+        guard let index = all.firstIndex(of: self) else { return .auto }
+        return all[(index + 1) % all.count]
+    }
 }
 
-enum OutputFormat: String, CaseIterable, ExpressibleByArgument {
-    case text
-    case json
-    case streamJSON = "stream-json"
+enum StatusLineItem: String, CaseIterable {
+    case currentDir = "current-dir"
+    case permission = "permission"
+    case model = "model"
+    case contextUsed = "context-used"
+    case gitBranch = "git-branch"
+    case contextRemaining = "context-remaining"
+    case contextWindow = "context-window"
+    case threadName = "thread-name"
+
+    static let defaultItems: [StatusLineItem] = [
+        .currentDir,
+        .permission,
+        .model,
+        .contextUsed,
+    ]
+
+    var label: String { rawValue }
+
+    var description: String {
+        switch self {
+        case .model: "Active local model"
+        case .permission: "Current permission level"
+        case .currentDir: "Working directory"
+        case .gitBranch: "Current Git branch (hidden outside Git repos)"
+        case .contextRemaining: "Remaining context window percentage"
+        case .contextUsed: "Used context window percentage"
+        case .contextWindow: "Model context window size"
+        case .threadName: "Current thread title or ID"
+        }
+    }
 }
+
+struct PastedAttachment {
+    let placeholder: String
+    let url: URL
+}
+
+enum ClipboardPasteResult {
+    case attachments([PastedAttachment])
+    case text(String)
+    case empty
+}
+
+struct CLIInterruptedError: Error {}
 
 enum CLIError: LocalizedError {
     case noInstalledModels
     case modelNotFound(String, available: [String])
     case threadNotFound(String)
-    case missingPrompt
     case invalidDirectory(String)
-    case attachmentNotFound(String)
 
     var errorDescription: String? {
         switch self {
         case .noInstalledModels:
-            return """
-            No compatible local models found.
-            Search and download one first:
-              modelcraft models search qwen
-              modelcraft models pull <org/model-id>
-            """
+            return "No compatible local models installed. Run `/model search <query>` and `/model pull <org/model-id>`."
         case .modelNotFound(let query, let available):
             let list = available.map { "  - \($0)" }.joined(separator: "\n")
             return "Model '\(query)' not found.\nInstalled models:\n\(list)"
         case .threadNotFound(let query):
             return "No thread matching '\(query)'."
-        case .missingPrompt:
-            return "No prompt provided. Pass a prompt argument or pipe input via stdin."
         case .invalidDirectory(let path):
             return "Directory does not exist: \(path)"
-        case .attachmentNotFound(let path):
-            return "File not found: \(path)"
         }
     }
 }
@@ -80,21 +127,20 @@ enum CLIError: LocalizedError {
 @MainActor
 enum CLIRuntime {
     private static let defaultModelKey = "cliDefaultModelID"
+    private static let statusLineItemsKey = "cliStatusLineItems"
     private static var bootstrapped = false
 
-    static func bootstrap(ephemeral: Bool = false, storeURL: URL? = nil) throws {
+    static func bootstrap(storeURL: URL? = nil) throws {
         guard !bootstrapped else { return }
         bootstrapped = true
 
         if let storeURL {
             ModelContainer.configureShared(url: storeURL)
         } else {
-            ModelContainer.configureShared(isStoredInMemoryOnly: ephemeral)
+            ModelContainer.configureShared(isStoredInMemoryOnly: false)
         }
 
-        if !ephemeral {
-            URL.moveLegacyAppSupportDirectory()
-        }
+        URL.moveLegacyAppSupportDirectory()
         Thread.linkLegacyMessages()
         try? Message.recoverInterruptedGenerationGroups()
         try? Ticket.recoverInterrupted()
@@ -112,10 +158,36 @@ enum CLIRuntime {
         }
     }
 
+    static var statusLineItems: [StatusLineItem] {
+        get {
+            guard let raw = UserDefaults.modelCraft.stringArray(forKey: statusLineItemsKey) else {
+                return StatusLineItem.defaultItems
+            }
+            return raw.compactMap(StatusLineItem.init(rawValue:))
+        }
+        set {
+            UserDefaults.modelCraft.set(newValue.map(\.rawValue), forKey: statusLineItemsKey)
+        }
+    }
+
+    static func resetStatusLineItems() {
+        UserDefaults.modelCraft.removeObject(forKey: statusLineItemsKey)
+    }
+
     static func loadModelStore() async -> LocalModelStore {
         let store = LocalModelStore()
         await store.reload()
         return store
+    }
+
+    static func resolveOptionalModel(in store: LocalModelStore) -> LocalModel? {
+        let models = store.models
+        guard !models.isEmpty else { return nil }
+        if let saved = defaultModelID,
+           let match = models.first(where: { $0.id == saved }) {
+            return match
+        }
+        return models[0]
     }
 
     static func resolveModel(query: String?, in store: LocalModelStore) throws -> LocalModel {
@@ -190,17 +262,11 @@ enum CLIRuntime {
         return try context.fetch(descriptor)
     }
 
-    static func findThread(prefix: String, project: Project? = nil) throws -> Thread {
+    static func findThread(prefix: String, project: Project) throws -> Thread {
         let needle = prefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let scoped = try fetchThreads(project: project)
         if let match = matchThread(needle: needle, in: scoped) {
             return match
-        }
-        if project != nil {
-            let all = try fetchThreads(project: nil)
-            if let match = matchThread(needle: needle, in: all) {
-                return match
-            }
         }
         throw CLIError.threadNotFound(prefix)
     }
@@ -241,60 +307,147 @@ enum CLIRuntime {
         }
     }
 
-    static func resolveFileURL(_ path: String, relativeTo directory: URL) throws -> URL {
-        let expanded = (path as NSString).expandingTildeInPath
-        let url: URL
-        if expanded.hasPrefix("/") {
-            url = URL(fileURLWithPath: expanded).standardizedFileURL
-        } else {
-            url = URL(fileURLWithPath: expanded, relativeTo: directory).standardizedFileURL
+    static func abbreviatedPath(_ url: URL) -> String {
+        let path = url.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == home {
+            return "~"
         }
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw CLIError.attachmentNotFound(url.path)
+        if path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
         }
-        return url
+        return path
     }
 
-    /// Parses `@path` mentions in a prompt. Images, videos, audio, and PDFs are extracted as
-    /// message attachments; text/code file mentions are resolved to clean paths in the prompt.
-    static func extractMentions(
-        from prompt: String,
-        workingDirectory: URL
-    ) -> (prompt: String, attachments: [URL]) {
-        var attachments: [URL] = []
-        let pattern = #"(?:^|(?<=\s))@(?:"([^"]+)"|([^\s,;:!?]+))"#
+    /// Reads the macOS clipboard for `Ctrl+V` pasting: returns media/document attachments
+    /// (with `[IMAGE #N]` / `[VIDEO #N]` / `[AUDIO #N]` / `[PDF #N]` placeholders) or plain text.
+    static func readClipboardPaste(
+        existingCounts: inout [String: Int]
+    ) -> ClipboardPasteResult {
+        let pasteboard = NSPasteboard.general
+
+        // 1. Check copied file URLs first (Finder copy).
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            var attachments: [PastedAttachment] = []
+            var nonMediaPaths: [String] = []
+            for rawURL in urls {
+                let url = rawURL.standardizedFileURL
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+                if !isDir.boolValue, let kind = attachmentKindLabel(for: url) {
+                    let nextNumber = (existingCounts[kind] ?? 0) + 1
+                    existingCounts[kind] = nextNumber
+                    attachments.append(PastedAttachment(placeholder: "[\(kind) #\(nextNumber)]", url: url))
+                } else {
+                    nonMediaPaths.append(url.path)
+                }
+            }
+            if !attachments.isEmpty {
+                return .attachments(attachments)
+            }
+            if !nonMediaPaths.isEmpty {
+                return .text(nonMediaPaths.joined(separator: " "))
+            }
+        }
+
+        // 2. Check raw image data (e.g. screenshot or copied image from browser/Preview).
+        if let imageURL = saveClipboardImageIfPresent(from: pasteboard) {
+            let kind = "IMAGE"
+            let nextNumber = (existingCounts[kind] ?? 0) + 1
+            existingCounts[kind] = nextNumber
+            return .attachments([
+                PastedAttachment(placeholder: "[\(kind) #\(nextNumber)]", url: imageURL),
+            ])
+        }
+
+        // 3. Fallback to plain text.
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            let singleLine = text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            return .text(singleLine)
+        }
+
+        return .empty
+    }
+
+    static func attachmentKindLabel(for url: URL) -> String? {
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return nil }
+        if type.conforms(to: .image) { return "IMAGE" }
+        if type.conforms(to: .movie) { return "VIDEO" }
+        if type.conforms(to: .audio) { return "AUDIO" }
+        if type.conforms(to: .pdf) { return "PDF" }
+        return nil
+    }
+
+    private static func saveClipboardImageIfPresent(from pasteboard: NSPasteboard) -> URL? {
+        let pngData: Data?
+        if let directPNG = pasteboard.data(forType: .png) {
+            pngData = directPNG
+        } else if let tiffData = pasteboard.data(forType: .tiff),
+                  let rep = NSBitmapImageRep(data: tiffData) {
+            pngData = rep.representation(using: .png, properties: [:])
+        } else {
+            pngData = nil
+        }
+
+        guard let pngData, !pngData.isEmpty else { return nil }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("modelcraft-cli-paste", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fileURL = directory.appendingPathComponent("paste-\(UUID().uuidString.prefix(8)).png")
+        do {
+            try pngData.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }
+
+    /// Resolves Codex-style `$skill-name` tokens in a prompt and injects the matching
+    /// `SKILL.md` content blocks into the turn prompt.
+    static func resolveSkillMentions(from prompt: String) -> (prompt: String, activatedSkills: [String]) {
+        SkillManager.shared.loadSkills()
+        let skills = SkillManager.shared.skills
+        guard !skills.isEmpty else { return (prompt, []) }
+
+        let pattern = #"(?:^|(?<=\s))\$([A-Za-z0-9._-]+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             return (prompt, [])
         }
         let nsPrompt = prompt as NSString
         let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: nsPrompt.length))
-        var rewritten = prompt
-        for match in matches.reversed() {
-            let pathRange = match.range(at: 1).location != NSNotFound
-                ? match.range(at: 1)
-                : match.range(at: 2)
-            let rawPath = nsPrompt.substring(with: pathRange)
-            guard let url = try? resolveFileURL(rawPath, relativeTo: workingDirectory) else {
+        guard !matches.isEmpty else { return (prompt, []) }
+
+        var canonicalByLower: [String: String] = [:]
+        for key in skills.keys {
+            canonicalByLower[key.lowercased()] = key
+        }
+
+        var seen: Set<String> = []
+        var activatedNames: [String] = []
+        var activatedBlocks: [String] = []
+        for match in matches {
+            let rawName = nsPrompt.substring(with: match.range(at: 1))
+            guard let canonicalName = canonicalByLower[rawName.lowercased()],
+                  seen.insert(canonicalName).inserted,
+                  let content = SkillManager.shared.activateSkill(name: canonicalName) else {
                 continue
             }
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            if !isDir.boolValue, isMediaOrDocumentAttachment(url) {
-                attachments.append(url)
-            }
-            if let swiftRange = Range(match.range, in: rewritten) {
-                rewritten.replaceSubrange(swiftRange, with: url.path)
-            }
+            activatedNames.append(canonicalName)
+            activatedBlocks.append(content)
         }
-        return (rewritten, attachments.reversed())
-    }
 
-    private static func isMediaOrDocumentAttachment(_ url: URL) -> Bool {
-        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
-        return type.conforms(to: .image)
-            || type.conforms(to: .movie)
-            || type.conforms(to: .audio)
-            || type.conforms(to: .pdf)
+        guard !activatedBlocks.isEmpty else {
+            return (prompt, [])
+        }
+
+        let combined = activatedBlocks.joined(separator: "\n\n") + "\n\n" + prompt
+        return (combined, activatedNames)
     }
 
     static func readPipedStdinIfAvailable() -> String? {
@@ -304,6 +457,53 @@ enum CLIRuntime {
         let text = String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
+    }
+
+    static func withSIGINT<T>(
+        onInterrupt: @escaping @MainActor () -> Void,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        let previousHandler = signal(SIGINT, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        source.setEventHandler {
+            Task { @MainActor in
+                onInterrupt()
+            }
+        }
+        source.resume()
+        defer {
+            source.cancel()
+            signal(SIGINT, previousHandler)
+        }
+        return try await operation()
+    }
+
+    static func runInterruptible<T>(
+        onInterrupt: (@MainActor () -> Void)? = nil,
+        operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        var interrupted = false
+        let task = Task { @MainActor in
+            try await operation()
+        }
+        return try await withSIGINT(onInterrupt: {
+            interrupted = true
+            task.cancel()
+            onInterrupt?()
+        }) {
+            do {
+                let value = try await task.value
+                if interrupted {
+                    throw CLIInterruptedError()
+                }
+                return value
+            } catch {
+                if interrupted {
+                    throw CLIInterruptedError()
+                }
+                throw error
+            }
+        }
     }
 
     static func formatBytes(_ bytes: Int64) -> String {
