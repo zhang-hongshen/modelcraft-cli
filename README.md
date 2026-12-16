@@ -17,7 +17,15 @@ Run local models on Apple silicon with file patching, sandboxed shell commands, 
 
 ### Install
 
-#### Prebuilt binary (GitHub Releases)
+#### Quick install (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zhang-hongshen/modelcraft-cli/main/install.sh | sh
+```
+
+This downloads the latest Apple silicon release, installs it to `~/.local/lib/modelcraft`, and links both `modelcraft` and `mc` into `~/.local/bin`. You can override the version or directories with `MODELCRAFT_VERSION`, `MODELCRAFT_INSTALL_DIR`, and `MODELCRAFT_BIN_DIR`.
+
+#### Manual download (GitHub Releases)
 
 Download the latest `modelcraft_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `modelcraft` alongside its `*.bundle` directories, and link `modelcraft` and its `mc` shortcut into your `PATH`:
 
