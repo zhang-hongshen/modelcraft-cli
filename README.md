@@ -8,49 +8,32 @@ Run local models on Apple silicon with file patching, sandboxed shell commands, 
 
 ---
 
-## Quickstart
-
-### Requirements
+## Requirements
 
 - macOS 15 or later on Apple silicon (`arm64`)
-- For building from source: Xcode / Swift 6.0 toolchain with the Metal toolchain installed
 
-### Install
+## Installation
 
-#### Quick install (recommended)
+1. **Download from GitHub Releases**
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/zhang-hongshen/modelcraft-cli/main/install.sh | sh
-```
+   Download the latest `modelcraft_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `modelcraft` alongside its `*.bundle` directories, and link `modelcraft` and `mc` into your `PATH`:
 
-This downloads the latest Apple silicon release, installs it to `~/.local/lib/modelcraft`, and links both `modelcraft` and `mc` into `~/.local/bin`. You can override the version or directories with `MODELCRAFT_VERSION`, `MODELCRAFT_INSTALL_DIR`, and `MODELCRAFT_BIN_DIR`.
+   ```bash
+   mkdir -p ~/.local/lib/modelcraft ~/.local/bin
+   tar -xzf modelcraft_*_macos_arm64.tar.gz -C ~/.local/lib/modelcraft
+   ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/modelcraft
+   ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/mc
+   ```
 
-#### Manual download (GitHub Releases)
+2. **Install via curl**
 
-Download the latest `modelcraft_<version>_macos_arm64.tar.gz` archive from [GitHub Releases](https://github.com/zhang-hongshen/modelcraft-cli/releases), extract it keeping `modelcraft` alongside its `*.bundle` directories, and link `modelcraft` and its `mc` shortcut into your `PATH`:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/zhang-hongshen/modelcraft-cli/main/install.sh | sh
+   ```
 
-```bash
-mkdir -p ~/.local/lib/modelcraft ~/.local/bin
-tar -xzf modelcraft_*_macos_arm64.tar.gz -C ~/.local/lib/modelcraft
-ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/modelcraft
-ln -sf ~/.local/lib/modelcraft/modelcraft ~/.local/bin/mc
-```
+   This installs the latest Apple silicon release to `~/.local/lib/modelcraft` and links `modelcraft` and `mc` into `~/.local/bin`. Override with `MODELCRAFT_VERSION`, `MODELCRAFT_INSTALL_DIR`, or `MODELCRAFT_BIN_DIR`.
 
-#### Build from source
-
-```bash
-git clone https://github.com/zhang-hongshen/modelcraft-cli.git
-cd modelcraft-cli
-xcodebuild build \
-  -scheme modelcraft-cli \
-  -configuration Release \
-  -destination 'platform=macOS,arch=arm64' \
-  -derivedDataPath build/DerivedData
-```
-
-Keep the built `modelcraft` binary together with the `*.bundle` directories from `build/DerivedData/Build/Products/Release`, and symlink `modelcraft` (and `mc`) onto your `PATH`.
-
-### First run
+## Usage
 
 Open your repository and start an interactive session with `modelcraft` (or `mc`):
 
