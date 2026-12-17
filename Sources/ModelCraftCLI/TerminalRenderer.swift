@@ -603,7 +603,7 @@ final class TerminalRenderer {
 
     @MainActor
     static func printBanner(
-        version: String = "0.2.0",
+        version: String = "0.1.0",
         model: LocalModel?,
         directory: URL,
         branch: String?

@@ -216,4 +216,4 @@ jobs:
           flags=(--verify-tag)
           [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
           [[ "$LATEST" == "true" ]] || flags+=(--latest=false)
-          gh release create "$TAG" "modelcraft_${VERSION}_macos_arm64.tar.gz" "${flags[@]}" --title "$VERSION" --notes-file notes.md
+          gh release create --repo "$GITHUB_REPOSITORY" "$TAG" "modelcraft_${VERSION}_macos_arm64.tar.gz" "${flags[@]}" --title "$VERSION" --notes-file notes.md

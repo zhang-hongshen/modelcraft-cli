@@ -9,7 +9,7 @@ struct ModelCraftCLI: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "modelcraft",
         abstract: "Local-first terminal AI coding assistant.",
-        version: "0.2.1"
+        version: "0.1.0"
     )
 
     @Option(
