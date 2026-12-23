@@ -141,4 +141,4 @@ You can also pass items directly (`/statusline current-dir permission model cont
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+See [LICENSE](LICENSE).
